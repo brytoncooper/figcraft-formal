@@ -1,6 +1,7 @@
 import FigCraftFormal.ConfirmedSave
 import FigCraftFormal.Cost
 import FigCraftFormal.DeltaCodec
+import FigCraftFormal.FigFidelity
 import FigCraftFormal.FigRoundTrip
 import FigCraftFormal.FormatCodec
 import FigCraftFormal.HeapGrowth
