@@ -17,6 +17,7 @@ Kept out of the main Rust repository so FigCraft CI requires no extra toolchains
 - `lean/FigCraftFormal/FormatCodec.lean` models PR 2 (`crates/format/src/compact/`): default-override reversal, self-mirror and 2-cycle rejection, one-hop acyclic mirror resolution, `materializedBudget` monotonicity / encode-decode budget soundness, and save/reload/resave idempotence.
 - `lean/FigCraftFormal/StructuralSharing.lean` models PR 3 (`crates/doc`) copy-on-write `Arc` sharing.
 - `lean/FigCraftFormal/LazyImages.lean` models `#1313` (`crates/doc`, `crates/format`, `crates/engine`): bounded encoded-byte LRU accounting and capacity invariants, per-member decompression cap soundness, content-hash integrity, lazy-vs-eager observational equivalence, and streaming pass-through save with undo pinning.
+- `lean/FigCraftFormal/HeapGrowth.lean` models `#2041` (`crates/collab/src/heap.rs`): WASM geometric pre-growth bounds (`MAX_STEP` cap, monotonicity, ≥1.5× geometric page step, linear cap above `2 * MAX_STEP`), balanced `reading()` RAII guard nesting, and OOM-exhaustion retry suppression.
 - `quint/figcraft_delta_sync.qnt` and `quint/figcraft_lazy_images.qnt` check safety invariants under random trace sampling, not exhaustive model checking or temporal liveness.
 
 ## Reproduce
