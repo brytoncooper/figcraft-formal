@@ -95,14 +95,28 @@ def LruCache.empty (maxBytes : Nat) : LruCache :=
 def LruCache.AccountingOk (c : LruCache) : Prop :=
   c.bytes = sumBytes c.entries
 
-/-- Insert `(k, blob)` into the LRU cache: remove any prior copy of `k`,
-    evict oldest entries until `blob.size` fits (or cache is empty), then
-    append `(k, blob)` as most-recently-used. -/
+/-- Insert `(k, blob)` into the LRU cache: remove any prior copy of `k`; if
+    `blob.size > c.maxBytes`, leave the remaining entries intact without
+    evicting the cache; otherwise evict oldest entries until `blob.size` fits
+    and append `(k, blob)` as most-recently-used. -/
 def LruCache.insert (c : LruCache) (k : ImageKey) (blob : Blob) : LruCache :=
   let cleaned := removeKey k c.entries
-  let kept := evictToFit blob.size c.maxBytes cleaned
-  let next := kept ++ [{ key := k, blob := blob }]
-  { entries := next, bytes := sumBytes next, maxBytes := c.maxBytes }
+  if blob.size ≤ c.maxBytes then
+    let kept := evictToFit blob.size c.maxBytes cleaned
+    let next := kept ++ [{ key := k, blob := blob }]
+    { entries := next, bytes := sumBytes next, maxBytes := c.maxBytes }
+  else
+    { entries := cleaned, bytes := sumBytes cleaned, maxBytes := c.maxBytes }
+
+theorem sumBytes_removeKey_le (k : ImageKey) (xs : List CacheEntry) :
+    sumBytes (removeKey k xs) ≤ sumBytes xs := by
+  induction xs with
+  | nil => simp [removeKey, sumBytes]
+  | cons e rest ih =>
+      simp only [removeKey]
+      split
+      · simp only [sumBytes]; omega
+      · simp only [sumBytes]; omega
 
 theorem sumBytes_append (xs ys : List CacheEntry) :
     sumBytes (xs ++ ys) = sumBytes xs + sumBytes ys := by
@@ -134,24 +148,23 @@ theorem evictToFit_fits_when_le (incoming maxBytes : Nat) (xs : List CacheEntry)
 /-- Theorem 1a: `LruCache.insert` always maintains exact byte accounting. -/
 theorem lru_insert_accounting (c : LruCache) (k : ImageKey) (blob : Blob) :
     (c.insert k blob).AccountingOk := by
-  rfl
+  unfold LruCache.insert LruCache.AccountingOk
+  split <;> rfl
 
-/-- Theorem 1b: Inserting any blob with `blob.size ≤ c.maxBytes` keeps total
-    cached bytes `≤ c.maxBytes`. -/
+/-- Theorem 1b: Inserting any blob preserves `bytes ≤ maxBytes` unconditionally
+    whenever the cache started within budget (oversized single blobs are skipped
+    without thrashing existing entries). -/
 theorem lru_insert_bounded (c : LruCache) (k : ImageKey) (blob : Blob)
-    (hSmall : blob.size ≤ c.maxBytes) :
+    (hAcc : c.AccountingOk) (hCap : c.bytes ≤ c.maxBytes) :
     (c.insert k blob).bytes ≤ c.maxBytes := by
-  simp only [LruCache.insert, sumBytes_append, sumBytes, Nat.add_zero]
-  exact evictToFit_fits_when_le blob.size c.maxBytes (removeKey k c.entries) hSmall
-
-/-- Theorem 1c: Even for an oversized single image (`blob.size ≤ maxMember`),
-    inserting it evicts all older entries and keeps `bytes ≤ max maxBytes maxMember`. -/
-theorem lru_insert_bounded_member (c : LruCache) (k : ImageKey) (blob : Blob)
-    (maxMember : Nat) (hCap : blob.size ≤ maxMember) :
-    (c.insert k blob).bytes ≤ max c.maxBytes maxMember := by
-  simp only [LruCache.insert, sumBytes_append, sumBytes, Nat.add_zero]
-  have h := evictToFit_bound blob.size c.maxBytes (removeKey k c.entries)
-  omega
+  unfold LruCache.insert
+  split
+  · rename_i hSmall
+    simp only [sumBytes_append, sumBytes, Nat.add_zero]
+    exact evictToFit_fits_when_le blob.size c.maxBytes (removeKey k c.entries) hSmall
+  · have hRem := sumBytes_removeKey_le k c.entries
+    rw [← hAcc] at hRem
+    exact Nat.le_trans hRem hCap
 
 theorem lookupKey_append_singleton_hit (xs : List CacheEntry) (k : ImageKey) (b : Blob) :
     lookupKey k (xs ++ [{ key := k, blob := b }]) = some b := by
@@ -161,10 +174,11 @@ theorem lookupKey_append_singleton_hit (xs : List CacheEntry) (k : ImageKey) (b 
       simp [lookupKey, ih]
 
 /-- Theorem 2a: Looking up `k` immediately after `insert k blob` always hits
-    and returns `blob`. -/
-theorem lru_insert_lookup_hit (c : LruCache) (k : ImageKey) (blob : Blob) :
+    whenever `blob.size ≤ c.maxBytes`. -/
+theorem lru_insert_lookup_hit (c : LruCache) (k : ImageKey) (blob : Blob)
+    (hSmall : blob.size ≤ c.maxBytes) :
     lookupKey k (c.insert k blob).entries = some blob := by
-  simp only [LruCache.insert]
+  simp only [LruCache.insert, hSmall, ↓reduceIte]
   exact lookupKey_append_singleton_hit _ k blob
 
 theorem lookupKey_removeKey_other (k k' : ImageKey) (xs : List CacheEntry) (hNe : k ≠ k') :
@@ -183,6 +197,14 @@ theorem lookupKey_removeKey_other (k k' : ImageKey) (xs : List CacheEntry) (hNe 
         simp only [lookupKey, ih, hNotK]
         cases lookupKey k rest <;> rfl
       · simp only [lookupKey, ih]
+
+/-- Theorem 2b: Attempting to insert an oversized blob (`blob.size > c.maxBytes`)
+    does not evict any other cached key `k' ≠ k`. -/
+theorem lru_oversized_preserves_other (c : LruCache) (k k' : ImageKey) (blob : Blob)
+    (hBig : ¬ blob.size ≤ c.maxBytes) (hNe : k' ≠ k) :
+    lookupKey k' (c.insert k blob).entries = lookupKey k' c.entries := by
+  simp only [LruCache.insert, hBig, ↓reduceIte]
+  exact lookupKey_removeKey_other k' k c.entries hNe
 
 /-!
   ### Per-Member Decompression Cap & Content-Hash Integrity
