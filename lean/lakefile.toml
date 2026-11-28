@@ -1,0 +1,6 @@
+name = "figcraft-formal"
+version = "0.1.0"
+defaultTargets = ["FigCraftFormal"]
+
+[[lean_lib]]
+name = "FigCraftFormal"
