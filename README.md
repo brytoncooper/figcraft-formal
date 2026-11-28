@@ -1,6 +1,6 @@
 # figcraft-formal
 
-Companion model-level Lean 4 proofs and Quint protocol simulations targeting [storytold/figcraft#1819](https://github.com/storytold/figcraft/issues/1819), [#2041](https://github.com/storytold/figcraft/issues/2041), and [#1313](https://github.com/storytold/figcraft/issues/1313).
+Companion model-level Lean 4 proofs and Quint protocol simulations targeting [storytold/figcraft#1819](https://github.com/storytold/figcraft/issues/1819), [#2041](https://github.com/storytold/figcraft/issues/2041), [#1313](https://github.com/storytold/figcraft/issues/1313), [#2366](https://github.com/storytold/figcraft/issues/2366), [#2384](https://github.com/storytold/figcraft/issues/2384), and [#1250](https://github.com/storytold/figcraft/issues/1250) / [#501](https://github.com/storytold/figcraft/issues/501).
 
 Kept out of the main Rust repository so FigCraft CI requires no extra toolchains.
 
@@ -8,8 +8,8 @@ Kept out of the main Rust repository so FigCraft CI requires no extra toolchains
 
 | Directory | Tool | Scope | Build / Run Time |
 |---|---|---|---|
-| `lean/` | Lean 4 (`v4.36.0`, zero Mathlib, zero `sorry`, zero custom axioms) | Model-level left-inverse round-trip for value-checked mirror deltas (`DeltaCodec.lean`), `.figcraft` format invariants (`FormatCodec.lean`), cost-monad step bounds (`Cost.lean`), CoW `Arc` sharing observational equivalence (`StructuralSharing.lean`), and lazy image loading + bounded encoded LRU + streaming pass-through save with undo pinning (`LazyImages.lean`). | ~3.5 s clean build |
-| `quint/` | Quint (`0.35.0`) | Bounded random simulations of: (1) mixed Delta v3 and Legacy v2 collab sync (`figcraft_delta_sync.qnt`), and (2) concurrent lazy image store reads, bounded encoded-byte LRU eviction, undo-history pinning, and 3-phase atomic streaming in-place save (`figcraft_lazy_images.qnt`). | ~2.3 s typecheck, ~4–7 s per simulation |
+| `lean/` | Lean 4 (`v4.36.0`, zero Mathlib, zero `sorry`, zero custom axioms) | Model-level proofs for mirror delta round-trip (`DeltaCodec.lean`), `.figcraft` format invariants (`FormatCodec.lean`), cost bounds (`Cost.lean`), CoW `Arc` sharing (`StructuralSharing.lean`), lazy image loading + bounded LRU + streaming save (`LazyImages.lean`), WASM heap growth (`HeapGrowth.lean`), web host confirmed saves (`ConfirmedSave.lean`), `.fig` round-trip & `--strict` export safety (`FigRoundTrip.lean`), and retained render sensitivity caching + culling soundness (`RetainedRender.lean`). | ~3.5 s clean build |
+| `quint/` | Quint (`0.35.0`) | Bounded random simulations of: (1) mixed Delta v3 and Legacy v2 collab sync (`figcraft_delta_sync.qnt`), (2) lazy image store + bounded LRU + 3-phase atomic streaming save (`figcraft_lazy_images.qnt`), (3) web host confirmed-save state machine (`figcraft_confirmed_save.qnt`), and (4) retained render page-scoped sensitivity cache (`figcraft_retained_render.qnt`). | ~2 s typecheck, <1 s per simulation |
 
 ## Scope Boundaries
 
@@ -18,7 +18,10 @@ Kept out of the main Rust repository so FigCraft CI requires no extra toolchains
 - `lean/FigCraftFormal/StructuralSharing.lean` models PR 3 (`crates/doc`) copy-on-write `Arc` sharing.
 - `lean/FigCraftFormal/LazyImages.lean` models `#1313` (`crates/doc`, `crates/format`, `crates/engine`): bounded encoded-byte LRU accounting and capacity invariants, per-member decompression cap soundness, content-hash integrity, lazy-vs-eager observational equivalence, and streaming pass-through save with undo pinning.
 - `lean/FigCraftFormal/HeapGrowth.lean` models `#2041` (`crates/collab/src/heap.rs`): WASM geometric pre-growth bounds (`MAX_STEP` cap, monotonicity, ≥1.5× geometric page step, linear cap above `2 * MAX_STEP`), balanced `reading()` RAII guard nesting, and OOM-exhaustion retry suppression.
-- `quint/figcraft_delta_sync.qnt` and `quint/figcraft_lazy_images.qnt` check safety invariants under random trace sampling, not exhaustive model checking or temporal liveness.
+- `lean/FigCraftFormal/ConfirmedSave.lean` and `quint/figcraft_confirmed_save.qnt` model `#2366` (`apps/figcraft-web`): opt-in confirmed saves, keeping `dirty` across in-flight edits/failures/timeouts, `hostFile` commit only on matching `saved {id}`, stale/duplicate/superseded ack isolation, and `figcraft:open` invalidation.
+- `lean/FigCraftFormal/FigRoundTrip.lean` models `#2384` (`crates/format/src/fig`, `apps/figcraft-cli`): exact export/import round-trip for `ImageFilters` (including tint sign polarity), `TextTypography`, `VariableMeta`, and `PrototypeDevice`, plus `--strict` export abort preserving disk contents.
+- `lean/FigCraftFormal/RetainedRender.lean` and `quint/figcraft_retained_render.qnt` model `#1250` / `#501` (`crates/render`): viewport bounding-box culling pixel equivalence, page-scoped sensitivity isolation, and `(docId, pageId)` cache soundness across zoom/pan frames.
+- All Quint specs check safety invariants under random trace sampling, not exhaustive model checking or temporal liveness.
 
 ## Reproduce
 
@@ -34,4 +37,12 @@ npx -y @informalsystems/quint run --max-samples=2000 --max-steps=40 --seed=42 \
 npx -y @informalsystems/quint typecheck quint/figcraft_lazy_images.qnt
 npx -y @informalsystems/quint run --max-samples=3000 --max-steps=50 --seed=42 \
   --invariant=inv_all quint/figcraft_lazy_images.qnt
+
+npx -y @informalsystems/quint typecheck quint/figcraft_confirmed_save.qnt
+npx -y @informalsystems/quint run --max-samples=3000 --max-steps=50 --seed=42 \
+  --invariant=allInvariants quint/figcraft_confirmed_save.qnt
+
+npx -y @informalsystems/quint typecheck quint/figcraft_retained_render.qnt
+npx -y @informalsystems/quint run --max-samples=3000 --max-steps=50 --seed=42 \
+  --invariant=invExactMatch quint/figcraft_retained_render.qnt
 ```
