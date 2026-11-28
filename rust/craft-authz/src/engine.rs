@@ -2,26 +2,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use crate::explain::{PermissionExplanation, explain_query};
 use crate::model::{AccessModel, Actor, Expr, Subject};
-use crate::store::InMemoryStore;
-
-/// One structured step in a server-side authorization trace (never leaked to unauthorized clients;
-/// HTTP edge returns fail-closed `404` per ADR-0002).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExplainStep {
-    pub entity: String,
-    pub id: String,
-    pub permission: String,
-    pub allowed: bool,
-    pub detail: String,
-}
-
-/// Result of [`Authorizer::explain`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Decision {
-    pub allowed: bool,
-    pub steps: Vec<ExplainStep>,
-}
+use crate::store::{AccessStore, InMemoryStore};
 
 /// Per-evaluation context shared across recursive checks and fixed-point iterations.
 struct EvalCtx<'a> {
@@ -31,15 +14,23 @@ struct EvalCtx<'a> {
     now: u64,
 }
 
-/// Embedded pure-Rust ReBAC evaluator over an [`AccessModel`] and [`InMemoryStore`].
-pub struct Authorizer<'a> {
+/// Embedded pure-Rust ReBAC evaluator over an [`AccessModel`] and any [`AccessStore`].
+pub struct Authorizer<'a, S: AccessStore + ?Sized = InMemoryStore> {
     model: &'a AccessModel,
-    store: &'a InMemoryStore,
+    store: &'a S,
 }
 
-impl<'a> Authorizer<'a> {
-    pub fn new(model: &'a AccessModel, store: &'a InMemoryStore) -> Self {
+impl<'a, S: AccessStore + ?Sized> Authorizer<'a, S> {
+    pub fn new(model: &'a AccessModel, store: &'a S) -> Self {
         Self { model, store }
+    }
+
+    pub fn model(&self) -> &'a AccessModel {
+        self.model
+    }
+
+    pub fn store(&self) -> &'a S {
+        self.store
     }
 
     /// Point check: does `actor` hold `permission` on `(resource_kind, resource_id)` in `ns` at `now`?
@@ -91,7 +82,7 @@ impl<'a> Authorizer<'a> {
         &self,
         ns: &str,
         actor: &Actor,
-        queries: &[(&str, &str, &str)], // (resource_kind, resource_id, permission)
+        queries: &[(&str, &str, &str)],
         now: u64,
     ) -> Vec<bool> {
         let reachable = self.subject_reachable(ns, actor, now);
@@ -213,7 +204,7 @@ impl<'a> Authorizer<'a> {
             .collect()
     }
 
-    /// Diagnostic explanation trace for logging / `onDenied` hooks.
+    /// Full recursive decision trace for diagnostics, `onDenied` hooks, and test failure output.
     pub fn explain(
         &self,
         ns: &str,
@@ -222,40 +213,13 @@ impl<'a> Authorizer<'a> {
         resource_id: &str,
         permission: &str,
         now: u64,
-    ) -> Decision {
-        let allowed = self.check(ns, actor, resource_kind, resource_id, permission, now);
-        let detail = if self
-            .model
-            .find_permission(resource_kind, permission)
-            .is_none()
-        {
-            format!("fail-closed: undeclared permission {resource_kind}#{permission}")
-        } else if allowed {
-            format!(
-                "granted {resource_kind}:{resource_id}#{permission} to {}:{}",
-                actor.kind, actor.id
-            )
-        } else {
-            format!(
-                "denied {resource_kind}:{resource_id}#{permission} to {}:{}",
-                actor.kind, actor.id
-            )
-        };
-        Decision {
-            allowed,
-            steps: vec![ExplainStep {
-                entity: resource_kind.to_string(),
-                id: resource_id.to_string(),
-                permission: permission.to_string(),
-                allowed,
-                detail,
-            }],
-        }
+    ) -> PermissionExplanation {
+        explain_query(self, ns, actor, resource_kind, resource_id, permission, now)
     }
 
     /// Reverse BFS computing `subjectReachable`: all `(entity, id, rel)` tuples reachable from
     /// `actor` (direct, wildcard, column-FK, or recursive `SubjectSet`), cycle-safe.
-    fn subject_reachable(
+    pub(crate) fn subject_reachable(
         &self,
         ns: &str,
         actor: &Actor,
@@ -269,14 +233,11 @@ impl<'a> Authorizer<'a> {
 
         for t in self
             .store
-            .tuples_for_subject(ns, &direct_subj, now)
-            .chain(self.store.tuples_for_subject(ns, &wild_subj, now))
+            .active_tuples_for_subject(ns, &direct_subj, now)
+            .into_iter()
+            .chain(self.store.active_tuples_for_subject(ns, &wild_subj, now))
         {
-            let node = (
-                t.resource_kind.clone(),
-                t.resource_id.clone(),
-                t.relation.clone(),
-            );
+            let node = (t.resource_kind, t.resource_id, t.relation);
             if reached.insert(node.clone()) {
                 queue.push_back(node);
             }
@@ -289,12 +250,8 @@ impl<'a> Authorizer<'a> {
 
         while let Some((sk, sid, srel)) = queue.pop_front() {
             let ss = Subject::subject_set(sk, sid, srel);
-            for t in self.store.tuples_for_subject(ns, &ss, now) {
-                let next = (
-                    t.resource_kind.clone(),
-                    t.resource_id.clone(),
-                    t.relation.clone(),
-                );
+            for t in self.store.active_tuples_for_subject(ns, &ss, now) {
+                let next = (t.resource_kind, t.resource_id, t.relation);
                 if reached.insert(next.clone()) {
                     queue.push_back(next);
                 }

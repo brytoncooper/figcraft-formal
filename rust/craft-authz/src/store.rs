@@ -1,12 +1,63 @@
-//! Transactional in-memory tuple + direct-FK column store ("one guest list").
+//! Transactional tuple + direct-FK column store ("one guest list").
 //!
 //! Models single-transaction grants, revocations, and application foreign-key updates with
-//! zero outbox lag. Mirrors the `Authorization` / `AccessChanges` separation so SQLite,
-//! PostgreSQL, or MySQL adapters plug behind the same contract.
+//! zero outbox lag. Concrete SQLite, PostgreSQL, or MySQL adapters implement [`AccessStore`].
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::model::{AccessModel, Subject, Tuple, ValidationError};
+use crate::model::{AccessModel, Actor, Subject, Tuple, ValidationError};
+
+/// Storage port implemented by [`InMemoryStore`] and pluggable SQLite/Postgres/MySQL backends.
+pub trait AccessStore {
+    /// Validate and atomically commit a transaction.
+    fn commit(&mut self, model: &AccessModel, tx: Transaction) -> Result<u64, ValidationError>;
+
+    /// Active tuples matching `(ns, subject)` at `now`.
+    fn active_tuples_for_subject(&self, ns: &str, subject: &Subject, now: u64) -> Vec<Tuple>;
+
+    /// Active direct entity edges `(target_kind, target_id)` from `(ns, entity, id, rel)` at `now`,
+    /// merging both dynamic tuples and column-backed FKs.
+    fn direct_entity_edges(
+        &self,
+        ns: &str,
+        entity: &str,
+        id: &str,
+        rel: &str,
+        now: u64,
+    ) -> Vec<(String, String)>;
+
+    /// Direct membership check for `(ns, entity, id, rel)` against `actor` or `actor.kind:*` at `now`.
+    fn direct_member(
+        &self,
+        ns: &str,
+        actor: &Actor,
+        entity: &str,
+        id: &str,
+        rel: &str,
+        now: u64,
+    ) -> bool;
+
+    /// Direct `(entity, id, relation)` hits whose column-backed FK points to `actor`.
+    fn fk_direct_hits(&self, ns: &str, actor: &Actor) -> Vec<(String, String, String)>;
+
+    /// All `(entity, id)` nodes present in `ns` (for cyclic fixed-point evaluation).
+    fn all_nodes_in_namespace(&self, ns: &str) -> HashSet<(String, String)>;
+
+    /// Distinct resource IDs of `resource_kind` stored in `ns` (sorted deterministically).
+    fn known_resource_ids(&self, ns: &str, resource_kind: &str) -> Vec<String>;
+
+    /// Optional diagnostic lookup of tuples on `(ns, entity, id, rel)` regardless of expiry,
+    /// used only by the explainer to report "expired 1h ago" witnesses.
+    fn all_tuples_for_resource_rel(
+        &self,
+        _ns: &str,
+        _entity: &str,
+        _id: &str,
+        _rel: &str,
+    ) -> Vec<Tuple> {
+        Vec::new()
+    }
+}
 
 /// Staged write operation inside an atomic [`Transaction`].
 #[derive(Clone, Debug)]
@@ -82,26 +133,25 @@ impl Transaction {
         });
         self
     }
+
+    pub fn ops(&self) -> &[WriteOp] {
+        &self.ops
+    }
 }
 
-type ResourceKey = (String, String, String, String); // (ns, resource_kind, resource_id, relation)
-type SubjectKey = (String, Subject); // (ns, subject)
-type FkKey = (String, String, String, String); // (ns, entity, id, relation)
-type FkTargetKey = (String, String, String); // (ns, target_entity, target_id)
+type ResourceKey = (String, String, String, String);
+type SubjectKey = (String, Subject);
+type FkKey = (String, String, String, String);
+type FkTargetKey = (String, String, String);
 
 /// Indexed in-memory store holding dynamic tuples and direct-FK column links.
 #[derive(Clone, Debug, Default)]
 pub struct InMemoryStore {
     tuples: Vec<Tuple>,
-    /// Forward index: `(ns, rk, rid, rel) -> indices in tuples`.
     by_resource_rel: HashMap<ResourceKey, Vec<usize>>,
-    /// Reverse index: `(ns, subject) -> indices in tuples`.
     by_subject: HashMap<SubjectKey, Vec<usize>>,
-    /// Direct FK columns: `(ns, entity, id, relation) -> (target_entity, target_id)`.
     fk_columns: HashMap<FkKey, (String, String)>,
-    /// Reverse FK index: `(ns, target_entity, target_id) -> {(entity, id, relation)}`.
     fk_by_target: HashMap<FkTargetKey, HashSet<(String, String, String)>>,
-    /// Monotonic revision bumped on every committed transaction.
     revision: u64,
 }
 
@@ -132,9 +182,7 @@ impl InMemoryStore {
         let mut rebuilt = false;
         for op in tx.ops {
             match op {
-                WriteOp::Grant(t) => {
-                    self.push_tuple_unchecked(t);
-                }
+                WriteOp::Grant(t) => self.push_tuple_unchecked(t),
                 WriteOp::Revoke {
                     namespace,
                     resource_kind,
@@ -200,6 +248,11 @@ impl InMemoryStore {
         self.revision = self.revision.saturating_add(1);
     }
 
+    /// Distinct resource IDs of `resource_kind` stored in `ns` (sorted deterministically).
+    pub fn known_resource_ids(&self, ns: &str, resource_kind: &str) -> Vec<String> {
+        AccessStore::known_resource_ids(self, ns, resource_kind)
+    }
+
     fn apply_fk(
         &mut self,
         namespace: String,
@@ -261,24 +314,24 @@ impl InMemoryStore {
             self.by_subject.entry(skey).or_default().push(idx);
         }
     }
+}
 
-    /// Active tuples matching `(ns, subject)` via reverse index.
-    pub(crate) fn tuples_for_subject<'a>(
-        &'a self,
-        ns: &str,
-        subject: &Subject,
-        now: u64,
-    ) -> impl Iterator<Item = &'a Tuple> {
-        let indices = self.by_subject.get(&(ns.to_string(), subject.clone()));
-        indices
-            .into_iter()
-            .flat_map(|v| v.iter().copied())
-            .filter_map(move |i| self.tuples.get(i).filter(|t| t.is_active(now)))
+impl AccessStore for InMemoryStore {
+    fn commit(&mut self, model: &AccessModel, tx: Transaction) -> Result<u64, ValidationError> {
+        InMemoryStore::commit(self, model, tx)
     }
 
-    /// Active direct entity edges `(target_kind, target_id)` from `(ns, entity, id, rel)`,
-    /// merging both dynamic tuples and column-backed FKs (`column_backed_relation_edges_equiv`).
-    pub(crate) fn direct_entity_edges(
+    fn active_tuples_for_subject(&self, ns: &str, subject: &Subject, now: u64) -> Vec<Tuple> {
+        let Some(indices) = self.by_subject.get(&(ns.to_string(), subject.clone())) else {
+            return Vec::new();
+        };
+        indices
+            .iter()
+            .filter_map(|&i| self.tuples.get(i).filter(|t| t.is_active(now)).cloned())
+            .collect()
+    }
+
+    fn direct_entity_edges(
         &self,
         ns: &str,
         entity: &str,
@@ -309,12 +362,10 @@ impl InMemoryStore {
         out
     }
 
-    /// Direct membership check for a single `(ns, entity, id, rel)` against `actor` or `actor.kind:*`,
-    /// including column-backed FKs (e.g. `file.owner -> user`).
-    pub(crate) fn direct_member(
+    fn direct_member(
         &self,
         ns: &str,
-        actor: &crate::model::Actor,
+        actor: &Actor,
         entity: &str,
         id: &str,
         rel: &str,
@@ -352,8 +403,15 @@ impl InMemoryStore {
         false
     }
 
-    /// All entity `(kind, id)` nodes present in `ns` (tuples + column-backed FKs), for cyclic fixed-point evaluation.
-    pub(crate) fn all_nodes_in_namespace(&self, ns: &str) -> HashSet<(String, String)> {
+    fn fk_direct_hits(&self, ns: &str, actor: &Actor) -> Vec<(String, String, String)> {
+        let tkey = (ns.to_string(), actor.kind.clone(), actor.id.clone());
+        self.fk_by_target
+            .get(&tkey)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn all_nodes_in_namespace(&self, ns: &str) -> HashSet<(String, String)> {
         let mut nodes = HashSet::new();
         for t in &self.tuples {
             if t.namespace != ns {
@@ -376,21 +434,7 @@ impl InMemoryStore {
         nodes
     }
 
-    /// All tuples in `ns` whose column-backed FK points to `(actor.kind, actor.id)` via O(1) reverse FK index.
-    pub(crate) fn fk_direct_hits(
-        &self,
-        ns: &str,
-        actor: &crate::model::Actor,
-    ) -> Vec<(String, String, String)> {
-        let tkey = (ns.to_string(), actor.kind.clone(), actor.id.clone());
-        self.fk_by_target
-            .get(&tkey)
-            .map(|set| set.iter().cloned().collect())
-            .unwrap_or_default()
-    }
-
-    /// Distinct resource IDs of `resource_kind` stored in `ns` (sorted deterministically).
-    pub fn known_resource_ids(&self, ns: &str, resource_kind: &str) -> Vec<String> {
+    fn known_resource_ids(&self, ns: &str, resource_kind: &str) -> Vec<String> {
         let mut ids = BTreeSet::new();
         for t in &self.tuples {
             if t.namespace == ns && t.resource_kind == resource_kind {
@@ -403,5 +447,27 @@ impl InMemoryStore {
             }
         }
         ids.into_iter().collect()
+    }
+
+    fn all_tuples_for_resource_rel(
+        &self,
+        ns: &str,
+        entity: &str,
+        id: &str,
+        rel: &str,
+    ) -> Vec<Tuple> {
+        let key = (
+            ns.to_string(),
+            entity.to_string(),
+            id.to_string(),
+            rel.to_string(),
+        );
+        let Some(indices) = self.by_resource_rel.get(&key) else {
+            return Vec::new();
+        };
+        indices
+            .iter()
+            .filter_map(|&i| self.tuples.get(i).cloned())
+            .collect()
     }
 }

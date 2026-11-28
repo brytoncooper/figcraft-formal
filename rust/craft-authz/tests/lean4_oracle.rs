@@ -3,6 +3,12 @@
 //!
 //! Zero external crate dependencies: serializes oracle requests and parses boolean/string-array
 //! responses using pure `std`.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
 
 use std::io::Write;
 use std::path::PathBuf;

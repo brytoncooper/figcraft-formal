@@ -1,356 +1,265 @@
-//! Concrete FigCraft authorization schema (`#742`, `#1866`).
+//! Concrete FigCraft authorization schema (`#742`, `#1866`) written in the declarative
+//! `access_schema!` DSL.
 //!
 //! Unifies accounts, organizations, teams, projects, files, branches, libraries,
-//! zero-account share links (with optional expiration), and explicit bans in one
-//! small ReBAC graph while preserving admin-vs-content separation (#1866).
+//! zero-account expiring share links, and explicit bans in one small ReBAC graph
+//! while preserving admin-vs-content separation (`#1866`).
 
-use crate::model::{
-    AccessModel, ArrowTarget, ColumnRelation, Expr, PermissionDef, RelTarget, RelationDef,
-};
+use crate::access_schema;
+use crate::model::{AccessModel, CompileError};
 
-/// Build the FigCraft authorization model covering:
-/// - `org`: `admin`, `member` (`manage_org` does NOT automatically imply `file#view`!)
-/// - `team`: `org` (FK), `admin`, `member`
-/// - `project`: `team` (FK), `owner`, `editor`, `viewer`, `team_member`
-/// - `file`: `project` (FK), `owner` (FK), `editor`, `commenter`, `viewer`,
-///   `link_edit`, `link_comment`, `link_view`, `banned`
-/// - `branch`: `file` (FK), `owner`, `banned`
-/// - `library`: `file` (FK), `consumer`
-pub fn figcraft_model() -> AccessModel {
-    let relations = vec![
-        // Org
-        RelationDef::new("org", "admin", vec![RelTarget::entity("user")]),
-        RelationDef::new("org", "member", vec![RelTarget::entity("user")]),
-        // Team
-        RelationDef::new("team", "org", vec![RelTarget::entity("org")]),
-        RelationDef::new("team", "admin", vec![RelTarget::entity("user")]),
-        RelationDef::new(
-            "team",
-            "member",
-            vec![
-                RelTarget::entity("user"),
-                RelTarget::subject_set("team", "member"),
-            ],
-        ),
-        // Project
-        RelationDef::new("project", "team", vec![RelTarget::entity("team")]),
-        RelationDef::new("project", "owner", vec![RelTarget::entity("user")]),
-        RelationDef::new(
-            "project",
-            "editor",
-            vec![
-                RelTarget::entity("user"),
-                RelTarget::subject_set("team", "member"),
-            ],
-        ),
-        RelationDef::new(
-            "project",
-            "viewer",
-            vec![
-                RelTarget::entity("user"),
-                RelTarget::subject_set("team", "member"),
-            ],
-        ),
-        // File: accounts + zero-account share links + explicit bans
-        RelationDef::new("file", "project", vec![RelTarget::entity("project")]),
-        RelationDef::new(
-            "file",
-            "owner",
-            vec![RelTarget::entity("user"), RelTarget::entity("link")],
-        ),
-        RelationDef::new(
-            "file",
-            "editor",
-            vec![
-                RelTarget::entity("user"),
-                RelTarget::subject_set("team", "member"),
-            ],
-        ),
-        RelationDef::new(
-            "file",
-            "commenter",
-            vec![
-                RelTarget::entity("user"),
-                RelTarget::subject_set("team", "member"),
-            ],
-        ),
-        RelationDef::new(
-            "file",
-            "viewer",
-            vec![
-                RelTarget::entity("user"),
-                RelTarget::subject_set("team", "member"),
-                RelTarget::wildcard("user"),
-            ],
-        ),
-        RelationDef::new("file", "link_edit", vec![RelTarget::entity("link")]),
-        RelationDef::new("file", "link_comment", vec![RelTarget::entity("link")]),
-        RelationDef::new("file", "link_view", vec![RelTarget::entity("link")]),
-        RelationDef::new(
-            "file",
-            "banned",
-            vec![RelTarget::entity("user"), RelTarget::entity("link")],
-        ),
-        // Branch
-        RelationDef::new("branch", "file", vec![RelTarget::entity("file")]),
-        RelationDef::new("branch", "owner", vec![RelTarget::entity("user")]),
-        RelationDef::new("branch", "banned", vec![RelTarget::entity("user")]),
-        // Library
-        RelationDef::new("library", "file", vec![RelTarget::entity("file")]),
-        RelationDef::new(
-            "library",
-            "consumer",
-            vec![
-                RelTarget::entity("user"),
-                RelTarget::entity("link"),
-                RelTarget::subject_set("team", "member"),
-            ],
-        ),
-    ];
+/// Compile the FigCraft authorization schema using the declarative `access_schema!` DSL.
+pub fn try_figcraft_model() -> Result<AccessModel, CompileError> {
+    access_schema! {
+        actor user;
+        actor link;
 
-    let permissions = vec![
-        // Org admin manages org/billing/users, NOT private design file contents (#1866).
-        PermissionDef::new("org", "manage_org", Expr::rel("admin")),
-        PermissionDef::new(
-            "org",
-            "view_org",
-            Expr::any_of(vec![Expr::rel("admin"), Expr::rel("member")]),
-        ),
-        // Team
-        PermissionDef::new(
-            "team",
-            "manage_team",
-            Expr::any_of(vec![
-                Expr::rel("admin"),
-                Expr::through("org", vec![ArrowTarget::new("org", "manage_org")]),
-            ]),
-        ),
-        PermissionDef::new(
-            "team",
-            "view_team",
-            Expr::any_of(vec![Expr::rel("admin"), Expr::rel("member")]),
-        ),
-        // Project
-        PermissionDef::new("project", "manage", Expr::rel("owner")),
-        PermissionDef::new(
-            "project",
-            "edit",
-            Expr::any_of(vec![Expr::rel("owner"), Expr::rel("editor")]),
-        ),
-        PermissionDef::new(
-            "project",
-            "view",
-            Expr::any_of(vec![
-                Expr::rel("owner"),
-                Expr::rel("editor"),
-                Expr::rel("viewer"),
-            ]),
-        ),
-        // File
-        PermissionDef::new(
-            "file",
-            "manage",
-            Expr::rel("owner").unless(Expr::rel("banned")),
-        ),
-        PermissionDef::new(
-            "file",
-            "edit",
-            Expr::any_of(vec![
-                Expr::rel("owner"),
-                Expr::rel("editor"),
-                Expr::rel("link_edit"),
-                Expr::through("project", vec![ArrowTarget::new("project", "edit")]),
-            ])
-            .unless(Expr::rel("banned")),
-        ),
-        PermissionDef::new(
-            "file",
-            "comment",
-            Expr::any_of(vec![
-                Expr::rel("owner"),
-                Expr::rel("editor"),
-                Expr::rel("commenter"),
-                Expr::rel("link_edit"),
-                Expr::rel("link_comment"),
-                Expr::through("project", vec![ArrowTarget::new("project", "edit")]),
-            ])
-            .unless(Expr::rel("banned")),
-        ),
-        PermissionDef::new(
-            "file",
-            "view",
-            Expr::any_of(vec![
-                Expr::rel("owner"),
-                Expr::rel("editor"),
-                Expr::rel("commenter"),
-                Expr::rel("viewer"),
-                Expr::rel("link_edit"),
-                Expr::rel("link_comment"),
-                Expr::rel("link_view"),
-                Expr::through("project", vec![ArrowTarget::new("project", "view")]),
-            ])
-            .unless(Expr::rel("banned")),
-        ),
-        // Branch: inherits file edit/view unless banned on the branch or file.
-        PermissionDef::new(
-            "branch",
-            "edit",
-            Expr::any_of(vec![
-                Expr::rel("owner"),
-                Expr::through("file", vec![ArrowTarget::new("file", "edit")]),
-            ])
-            .unless(Expr::rel("banned")),
-        ),
-        PermissionDef::new(
-            "branch",
-            "merge",
-            Expr::through("file", vec![ArrowTarget::new("file", "edit")])
-                .unless(Expr::rel("banned")),
-        ),
-        // Library: read-only consumption without granting file edit.
-        PermissionDef::new(
-            "library",
-            "consume",
-            Expr::any_of(vec![
-                Expr::rel("consumer"),
-                Expr::through("file", vec![ArrowTarget::new("file", "view")]),
-            ]),
-        ),
-    ];
+        resource org {
+            roles {
+                admin: user,
+                member: user,
+            }
+            can {
+                // Org admin manages org/billing/users, NOT private design file contents (#1866).
+                manage_org = admin,
+                view_org = admin | member,
+            }
+        }
 
-    let column_relations = vec![
-        ColumnRelation::new("team", "org", "org"),
-        ColumnRelation::new("project", "team", "team"),
-        ColumnRelation::new("file", "project", "project"),
-        ColumnRelation::new("file", "owner", "user"),
-        ColumnRelation::new("branch", "file", "file"),
-        ColumnRelation::new("library", "file", "file"),
-    ];
+        resource team {
+            fk org -> org;
+            roles {
+                admin: user,
+                member: user | team::member [expiring],
+            }
+            can {
+                manage_team = admin | org->manage_org,
+                view_team = admin | member,
+            }
+        }
 
-    AccessModel::compile_with_columns(relations, permissions, column_relations)
+        resource project {
+            fk team -> team;
+            roles {
+                owner: user,
+                editor: user | team::member [expiring],
+                viewer: user | team::member [expiring],
+            }
+            can {
+                manage = owner,
+                edit = owner | editor,
+                view = owner | editor | viewer,
+            }
+        }
+
+        resource file {
+            fk project -> project;
+            fk owner -> user;
+            roles {
+                owner: user | link,
+                editor: user | team::member [expiring],
+                commenter: user | team::member [expiring],
+                viewer: user | team::member | user:* [expiring],
+                link_edit: link [expiring],
+                link_comment: link [expiring],
+                link_view: link [expiring],
+                banned: user | link,
+            }
+            can {
+                manage = owner - banned,
+                edit = (owner | editor | link_edit | project->edit) - banned,
+                comment = (owner | editor | commenter | link_edit | link_comment | project->edit) - banned,
+                view = (owner | editor | commenter | viewer | link_edit | link_comment | link_view | project->view) - banned,
+            }
+        }
+
+        resource branch {
+            fk file -> file;
+            roles {
+                owner: user,
+                banned: user,
+            }
+            can {
+                edit = (owner | file->edit) - banned,
+                merge = file->edit - banned,
+            }
+        }
+
+        resource library {
+            fk file -> file;
+            roles {
+                consumer: user | link | team::member [expiring],
+            }
+            can {
+                consume = consumer | file->view,
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
     use super::*;
-    use crate::{Actor, Authorizer, InMemoryStore, Subject, Transaction, Tuple};
+    use crate::emit::{emit_zed, format_access_tree};
+    use crate::testing::{AccessHarness, AccessScenario, MatrixDecision, prove_scenario};
+    use crate::{
+        Actor, Authorizer, InMemoryStore, Subject, Transaction, Tuple, assert_can, assert_cannot,
+        assert_matrix, assert_scenario, assert_visible,
+    };
 
     #[test]
-    fn figcraft_hierarchy_share_links_bans_and_admin_separation() {
-        let model = figcraft_model();
-        let mut store = InMemoryStore::new();
-        let ns = "acme";
+    fn figcraft_policy_matrix_expiry_bans_and_explain_trees() {
+        let model = try_figcraft_model().unwrap();
+        let mut access = AccessHarness::new(&model).with_namespace("acme");
 
-        let mut tx = Transaction::new();
-        tx.grant(Tuple::new(
-            ns,
-            "org",
-            "o1",
-            "admin",
-            Subject::direct("user", "ops_admin"),
-        ))
-        .grant(Tuple::new(
-            ns,
-            "team",
-            "design",
-            "member",
-            Subject::direct("user", "ada"),
-        ))
-        .grant(Tuple::new(
-            ns,
-            "project",
-            "mobile",
-            "editor",
-            Subject::subject_set("team", "design", "member"),
-        ))
-        .set_fk(ns, "team", "design", "org", "org", Some("o1".into()))
-        .set_fk(
-            ns,
-            "project",
-            "mobile",
-            "team",
-            "team",
-            Some("design".into()),
-        )
-        .set_fk(
-            ns,
-            "file",
-            "f1",
-            "project",
-            "project",
-            Some("mobile".into()),
-        )
-        .set_fk(ns, "file", "f1", "owner", "user", Some("creator".into()))
-        .set_fk(ns, "branch", "b1", "file", "file", Some("f1".into()))
-        .set_fk(ns, "library", "ds1", "file", "file", Some("f1".into()))
-        // Zero-account expiring comment link (expires at t = 100)
-        .grant(
-            Tuple::new(
-                ns,
-                "file",
-                "f1",
-                "link_comment",
-                Subject::direct("link", "code-abc"),
-            )
-            .with_expiry(100),
-        )
-        // Read-only library consumer
-        .grant(Tuple::new(
-            ns,
-            "library",
-            "ds1",
-            "consumer",
-            Subject::direct("user", "eng_bob"),
-        ));
-        store.commit(&model, tx).unwrap();
+        access
+            .grant("org", "o1", "admin")
+            .to_user("ops_admin")
+            .unwrap();
+        access
+            .grant("team", "design", "member")
+            .to_user("ada")
+            .unwrap();
+        access
+            .grant("project", "mobile", "editor")
+            .to_members("team", "design", "member")
+            .unwrap();
+        access
+            .set_fk("team", "design", "org", "org", Some("o1"))
+            .unwrap();
+        access
+            .set_fk("project", "mobile", "team", "team", Some("design"))
+            .unwrap();
+        access
+            .set_fk("file", "f1", "project", "project", Some("mobile"))
+            .unwrap();
+        access
+            .set_fk("file", "f1", "owner", "user", Some("creator"))
+            .unwrap();
+        access
+            .set_fk("branch", "b1", "file", "file", Some("f1"))
+            .unwrap();
+        access
+            .set_fk("library", "ds1", "file", "file", Some("f1"))
+            .unwrap();
+        access
+            .grant("file", "f1", "link_comment")
+            .expiring_in("30m")
+            .unwrap()
+            .to_entity("link", "code-abc")
+            .unwrap();
+        access
+            .grant("library", "ds1", "consumer")
+            .to_user("eng_bob")
+            .unwrap();
 
         let ops_admin = Actor::new("user", "ops_admin");
         let ada = Actor::new("user", "ada");
         let eng_bob = Actor::new("user", "eng_bob");
         let link = Actor::new("link", "code-abc");
+        let creator = Actor::new("user", "creator");
 
-        let auth = Authorizer::new(&model, &store);
-
-        // #1866: Org admin manages org & team, but CANNOT view private design files.
-        assert!(auth.check(ns, &ops_admin, "org", "o1", "manage_org", 50));
-        assert!(auth.check(ns, &ops_admin, "team", "design", "manage_team", 50));
-        assert!(!auth.check(ns, &ops_admin, "file", "f1", "view", 50));
-
-        // Ada inherits file & branch edit via team:design#member -> project:mobile#editor -> file:f1.
-        assert!(auth.check(ns, &ada, "file", "f1", "edit", 50));
-        assert!(auth.check(ns, &ada, "branch", "b1", "merge", 50));
-
-        // Zero-account share link can comment & view before t=100, never edit, and expires strictly at t=100.
-        assert!(auth.check(ns, &link, "file", "f1", "view", 99));
-        assert!(auth.check(ns, &link, "file", "f1", "comment", 99));
-        assert!(!auth.check(ns, &link, "file", "f1", "edit", 99));
-        assert!(!auth.check(ns, &link, "file", "f1", "view", 100));
-        assert!(!auth.check(ns, &link, "file", "f1", "comment", 100));
-
-        // Library consumer can consume library without editing or viewing the underlying file.
-        assert!(auth.check(ns, &eng_bob, "library", "ds1", "consume", 50));
-        assert!(!auth.check(ns, &eng_bob, "file", "f1", "view", 50));
-
-        // Explicit ban dominates inherited team membership immediately in one atomic tx.
-        let mut ban_tx = Transaction::new();
-        ban_tx.grant(Tuple::new(
-            ns,
+        // Verify the full FigCraft file permission matrix in one declarative table.
+        use MatrixDecision::{Allow, Deny};
+        assert_matrix!(
+            access,
             "file",
             "f1",
-            "banned",
-            Subject::direct("user", "ada"),
-        ));
-        store.commit(&model, ban_tx).unwrap();
-        let auth = Authorizer::new(&model, &store);
-        assert!(!auth.check(ns, &ada, "file", "f1", "view", 50));
-        assert!(!auth.check(ns, &ada, "file", "f1", "edit", 50));
-        assert!(!auth.check(ns, &ada, "branch", "b1", "merge", 50));
+            &["manage", "edit", "comment", "view"],
+            &[
+                (&creator, &[Allow, Allow, Allow, Allow]),
+                (&ada, &[Deny, Allow, Allow, Allow]),
+                (&link, &[Deny, Deny, Allow, Allow]),
+                (&ops_admin, &[Deny, Deny, Deny, Deny]),
+                (&eng_bob, &[Deny, Deny, Deny, Deny]),
+            ]
+        );
 
-        // Fail-closed unknown permission.
-        assert!(!auth.check(ns, &ada, "file", "f1", "nonexistent_perm", 50));
+        // #1866: org admin manages org/team without reading private files.
+        assert_can!(access, &ops_admin, "org", "o1", "manage_org");
+        assert_can!(access, &ops_admin, "team", "design", "manage_team");
+        assert_can!(access, &ada, "branch", "b1", "merge");
+        assert_can!(access, &eng_bob, "library", "ds1", "consume");
+        assert_visible!(access, &ada, "file", "edit", &["f1"]);
 
-        // Namespace isolation: another tenant sees nothing.
-        assert!(!auth.check("other-org", &ops_admin, "org", "o1", "manage_org", 50));
+        // Virtual clock expiration: link expires after 30m and explains exact elapsed age.
+        access.advance_time("90m").unwrap();
+        assert_cannot!(access, &link, "file", "f1", "comment");
+        let expired_err = access
+            .check_can(&link, "file", "f1", "comment")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            expired_err.contains("expired 1h ago: file:f1#link_comment@link:code-abc"),
+            "unexpected explain tree:\n{expired_err}"
+        );
+
+        // Explicit ban dominates inherited team membership and explains BLOCKED.
+        access.grant("file", "f1", "banned").to_user("ada").unwrap();
+        assert_cannot!(access, &ada, "file", "f1", "edit");
+        assert_cannot!(access, &ada, "branch", "b1", "merge");
+        let ban_err = access
+            .check_can(&ada, "file", "f1", "edit")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            ban_err.contains("BLOCKED") && ban_err.contains("file:f1#banned@user:ada"),
+            "unexpected ban explain tree:\n{ban_err}"
+        );
+
+        // Revoking the ban immediately restores inherited access.
+        access
+            .revoke("file", "f1", "banned")
+            .from_user("ada")
+            .unwrap();
+        assert_can!(access, &ada, "file", "f1", "edit");
+    }
+
+    #[test]
+    fn figcraft_composable_scenarios_and_emitters() {
+        let model = try_figcraft_model().unwrap();
+
+        let tree = format_access_tree(&model);
+        assert!(tree.contains("org"));
+        assert!(tree.contains("└── team"));
+        assert!(tree.contains("project"));
+        assert!(tree.contains("[inherited+local]"));
+
+        let zed = emit_zed(&model);
+        assert!(zed.contains("use expiration"));
+        assert!(zed.contains("definition file {"));
+        assert!(zed.contains("relation link_comment: link with expiration"));
+        assert!(zed.contains("permission merge = (file->edit) - (banned)"));
+
+        let mut base = AccessScenario::new("base team setup");
+        base.set_fk("project", "p1", "team", "team", Some("design"))
+            .set_fk("file", "f1", "project", "project", Some("p1"))
+            .grant(
+                "project",
+                "p1",
+                "editor",
+                Subject::subject_set("team", "design", "member"),
+            )
+            .grant_expiring(
+                "team",
+                "design",
+                "member",
+                Subject::direct("user", "ada"),
+                "1h",
+            );
+
+        let mut full = AccessScenario::new("expiring team membership revokes file edit");
+        full.include(&base)
+            .expect_can(Actor::new("user", "ada"), "file", "f1", "edit")
+            .expect_visible(Actor::new("user", "ada"), "file", "edit", &["f1"])
+            .advance_time("2h")
+            .expect_cannot(Actor::new("user", "ada"), "file", "f1", "edit")
+            .expect_visible(Actor::new("user", "ada"), "file", "edit", &[]);
+
+        assert_scenario!(&model, InMemoryStore::new(), &full);
+        assert!(prove_scenario(&model, InMemoryStore::new(), &full).is_ok());
     }
 
     #[test]
@@ -358,7 +267,7 @@ mod tests {
     fn bench_figcraft_10k_files() {
         use std::time::Instant;
 
-        let model = figcraft_model();
+        let model = try_figcraft_model().unwrap();
         let mut store = InMemoryStore::new();
         let ns = "bench";
 

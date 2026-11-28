@@ -2,12 +2,71 @@
 
 A zero-dependency, `#![forbid(unsafe_code)]` pure-Rust reference prototype of transactional embedded ReBAC for [`storytold/figcraft#742`](https://github.com/storytold/figcraft/issues/742) and [`#1866`](https://github.com/storytold/figcraft/issues/1866), implementing the exact formal semantics proved in the 27 zero-`sorry` Lean 4 theorems of [`dads-framework/formal/access-proofs`](https://github.com/brytoncooper/dads-framework/blob/main/formal/access-proofs/README.md).
 
+## Declarative DSL (`access_schema!`)
+
+```rust
+let model = access_schema! {
+    actor user;
+    actor link;
+
+    resource org {
+        roles { admin: user, member: user, }
+        can { manage_org = admin, view_org = admin | member, }
+    }
+
+    resource team {
+        fk org -> org;
+        roles { admin: user, member: user | team::member [expiring], }
+        can { manage_team = admin | org->manage_org, view_team = admin | member, }
+    }
+
+    resource file {
+        fk project -> project;
+        fk owner -> user;
+        roles {
+            owner: user | link,
+            editor: user | team::member [expiring],
+            link_comment: link [expiring],
+            banned: user | link,
+        }
+        can {
+            edit = (owner | editor | project->edit) - banned,
+            comment = (owner | editor | link_comment | project->edit) - banned,
+        }
+    }
+}?;
+```
+
+## Policy Testing Harness (`AccessHarness` & `assert_matrix!`)
+
+```rust
+let mut access = AccessHarness::new(&model).with_namespace("acme");
+access.grant("file", "f1", "link_comment").expiring_in("30m")?.to_entity("link", "code-abc")?;
+
+assert_matrix!(
+    access, "file", "f1",
+    &["manage", "edit", "comment", "view"],
+    &[
+        (&creator,   &[Allow, Allow, Allow, Allow]),
+        (&ada,       &[Deny,  Allow, Allow, Allow]),
+        (&link,      &[Deny,  Deny,  Allow, Allow]),
+        (&ops_admin, &[Deny,  Deny,  Deny,  Deny]),
+    ]
+);
+
+access.advance_time("90m")?;
+assert_cannot!(access, &link, "file", "f1", "comment");
+```
+
+Failed assertions print the full recursive `PermissionTrace` tree (`ALLOW` / `DENY` / `BLOCKED` / `expired 1h ago: ...` / `no active parent relationship`) or a formatted matrix diff table (`allow (got deny)`).
+
 ## Highlights
 
-- **Zero external crate dependencies** (`std` only) and `#![forbid(unsafe_code)]`.
-- **Single-transaction semantics ("one guest list"):** grants, revocations, bans, and direct foreign-key `ColumnRelation` updates commit atomically with zero outbox lag.
-- **Concrete FigCraft model (`src/figcraft.rs`):** unifies `org -> team -> project -> file -> branch / library`, existing zero-account share links (`link_edit` / `link_comment` / `link_view` with exact `expires_at` cutoff), admin-vs-content separation (`#1866`), and `.unless(banned)` ban dominance.
-- **Differentially verified against the compiled Lean 4 oracle (`tests/lean4_oracle.rs`):** randomized cyclic folders, mutually nested groups, wildcards, `.unless()` bans, `throughAll` (including 0-edge fail-closed cases), and exact `expires_at <= now` cutoffs.
+- **Zero external crate dependencies** (`std` only), `#![forbid(unsafe_code)]`, zero `unwrap`/`expect`/`panic` in library code.
+- **Pluggable `AccessStore` trait** with transactional `InMemoryStore` (forward, reverse, and reverse-FK indexes) so SQLite, Postgres, or MySQL adapters plug behind the same contract.
+- **Emitters (`src/emit.rs`):** `format_access_tree(&model)` renders a deterministic ASCII hierarchy tree with `[inherited]` / `[inherited+local]` / `[local]` tags; `emit_zed(&model)` emits valid SpiceDB `.zed` text with `use expiration`.
+- **Composable scenarios (`AccessScenario` + `prove_scenario`):** Write a policy test once with `include()` and execute it identically across any `AccessStore` backend.
+- **Concrete FigCraft model (`src/figcraft.rs`):** Unifies `org -> team -> project -> file -> branch / library`, zero-account expiring share links, admin-vs-content separation (`#1866`), and `.unless(banned)` ban dominance.
 
 ## Verified Results
 
@@ -20,7 +79,7 @@ A zero-dependency, `#![forbid(unsafe_code)]` pure-Rust reference prototype of tr
 ## Run
 
 ```bash
-# Unit tests + FigCraft scenarios + Lean 4 differential oracle (if DADS_ACCESS_ORACLE is available)
+# Unit tests + DSL/harness tests + Lean 4 differential oracle (if DADS_ACCESS_ORACLE is available)
 cargo test -- --nocapture
 
 # 10,000-file release benchmark

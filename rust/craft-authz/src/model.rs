@@ -19,6 +19,12 @@ impl Actor {
     }
 }
 
+impl fmt::Display for Actor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.kind, self.id)
+    }
+}
+
 /// Subject stored in a relationship tuple.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Subject {
@@ -73,6 +79,16 @@ impl Subject {
                 },
             ) => kind == entity && relation == tr,
             _ => false,
+        }
+    }
+}
+
+impl fmt::Display for Subject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Direct { kind, id } => write!(f, "{kind}:{id}"),
+            Self::Wildcard { kind } => write!(f, "{kind}:*"),
+            Self::SubjectSet { kind, id, relation } => write!(f, "{kind}:{id}#{relation}"),
         }
     }
 }
@@ -149,6 +165,7 @@ pub struct RelationDef {
     pub entity: String,
     pub name: String,
     pub targets: Vec<RelTarget>,
+    pub expirable: bool,
 }
 
 impl RelationDef {
@@ -161,7 +178,13 @@ impl RelationDef {
             entity: entity.into(),
             name: name.into(),
             targets,
+            expirable: false,
         }
+    }
+
+    pub fn expirable(mut self) -> Self {
+        self.expirable = true;
+        self
     }
 }
 
@@ -258,6 +281,39 @@ impl Expr {
             exclude: Box::new(exclude),
         }
     }
+
+    /// Human-readable expression text matching `.zed` / tree notation.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Rel(r) => r.clone(),
+            Self::AnyOf(cs) => cs
+                .iter()
+                .map(|c| match c {
+                    Self::Exclude { .. } => format!("({})", c.describe()),
+                    _ => c.describe(),
+                })
+                .collect::<Vec<_>>()
+                .join(" + "),
+            Self::AllOf(cs) => format!(
+                "({})",
+                cs.iter()
+                    .map(Self::describe)
+                    .collect::<Vec<_>>()
+                    .join(" & ")
+            ),
+            Self::Exclude { include, exclude } => {
+                format!("({}) - ({})", include.describe(), exclude.describe())
+            }
+            Self::Through { relation, targets } => {
+                let perm = targets.first().map_or("?", |t| t.permission.as_str());
+                format!("{relation}->{perm}")
+            }
+            Self::ThroughAll { relation, targets } => {
+                let perm = targets.first().map_or("?", |t| t.permission.as_str());
+                format!("{relation}.all({perm})")
+            }
+        }
+    }
 }
 
 /// Declared permission on an entity.
@@ -305,7 +361,7 @@ impl fmt::Display for ValidationError {
             } => {
                 write!(
                     f,
-                    "subject {subject:?} is not allowed for {entity}#{relation}"
+                    "subject {subject} is not allowed for {entity}#{relation}"
                 )
             }
         }
@@ -314,9 +370,107 @@ impl fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
+/// Error returned when compiling a schema via the declarative DSL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompileError {
+    DuplicateEntity(String),
+    DuplicateRelation {
+        entity: String,
+        relation: String,
+    },
+    DuplicatePermission {
+        entity: String,
+        permission: String,
+    },
+    UnknownRelation {
+        entity: String,
+        permission: String,
+        relation: String,
+    },
+    UnknownArrowTargetPermission {
+        entity: String,
+        permission: String,
+        relation: String,
+        target_entity: String,
+        target_permission: String,
+    },
+    NoEntityTargetsForArrow {
+        entity: String,
+        permission: String,
+        relation: String,
+    },
+    MissingInheritedPermission {
+        entity: String,
+        relation: String,
+        permission: String,
+    },
+    SelfReferentialPermission {
+        entity: String,
+        permission: String,
+    },
+}
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateEntity(e) => write!(f, "duplicate entity `{e}`"),
+            Self::DuplicateRelation { entity, relation } => {
+                write!(f, "duplicate relation `{entity}#{relation}`")
+            }
+            Self::DuplicatePermission { entity, permission } => {
+                write!(f, "duplicate permission `{entity}#{permission}`")
+            }
+            Self::UnknownRelation {
+                entity,
+                permission,
+                relation,
+            } => write!(
+                f,
+                "permission `{entity}#{permission}` references unknown relation or permission `{relation}`"
+            ),
+            Self::UnknownArrowTargetPermission {
+                entity,
+                permission,
+                relation,
+                target_entity,
+                target_permission,
+            } => write!(
+                f,
+                "permission `{entity}#{permission}` traverses `{relation}->{target_permission}`, but `{target_entity}` has no permission `{target_permission}`"
+            ),
+            Self::NoEntityTargetsForArrow {
+                entity,
+                permission,
+                relation,
+            } => write!(
+                f,
+                "permission `{entity}#{permission}` traverses `{relation}`, which has no direct entity targets"
+            ),
+            Self::MissingInheritedPermission {
+                entity,
+                relation,
+                permission,
+            } => write!(
+                f,
+                "entity `{entity}` inherits `{permission}` via `{relation}`, but parent does not declare `{permission}`"
+            ),
+            Self::SelfReferentialPermission { entity, permission } => {
+                write!(
+                    f,
+                    "permission `{entity}#{permission}` directly references itself without traversing a relation"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for CompileError {}
+
 /// Compiled authorization schema with O(1) relation/permission lookups and cycle detection.
 #[derive(Clone, Debug)]
 pub struct AccessModel {
+    pub actors: Vec<String>,
+    pub entities: Vec<String>,
     pub relations: Vec<RelationDef>,
     pub permissions: Vec<PermissionDef>,
     pub column_relations: Vec<ColumnRelation>,
@@ -335,6 +489,33 @@ impl AccessModel {
         permissions: Vec<PermissionDef>,
         column_relations: Vec<ColumnRelation>,
     ) -> Self {
+        let mut entities = Vec::new();
+        for r in &relations {
+            if !entities.contains(&r.entity) {
+                entities.push(r.entity.clone());
+            }
+        }
+        for p in &permissions {
+            if !entities.contains(&p.entity) {
+                entities.push(p.entity.clone());
+            }
+        }
+        Self::from_parts(
+            Vec::new(),
+            entities,
+            relations,
+            permissions,
+            column_relations,
+        )
+    }
+
+    pub(crate) fn from_parts(
+        actors: Vec<String>,
+        entities: Vec<String>,
+        relations: Vec<RelationDef>,
+        permissions: Vec<PermissionDef>,
+        column_relations: Vec<ColumnRelation>,
+    ) -> Self {
         let mut rel_index = HashMap::with_capacity(relations.len());
         for (i, r) in relations.iter().enumerate() {
             rel_index.insert((r.entity.clone(), r.name.clone()), i);
@@ -345,6 +526,8 @@ impl AccessModel {
         }
         let has_perm_cycles = detect_permission_cycles(&permissions);
         Self {
+            actors,
+            entities,
             relations,
             permissions,
             column_relations,
@@ -421,7 +604,6 @@ fn detect_permission_cycles(permissions: &[PermissionDef]) -> bool {
         collect_arrow_deps(&p.expr, &mut deps);
         adj.insert((p.entity.as_str(), p.name.as_str()), deps);
     }
-    // 0 = unvisited, 1 = visiting, 2 = done
     let mut color: HashMap<(&str, &str), u8> = HashMap::with_capacity(permissions.len());
     fn dfs<'a>(
         node: (&'a str, &'a str),

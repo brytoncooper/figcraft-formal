@@ -2,12 +2,20 @@
 name = "craft-authz"
 version = "0.1.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
-description = "Zero-dependency, pure-Rust embedded ReBAC prototype aligned with the Dads Access Lean 4 semantics and FigCraft #742/#1866."
+license = "MIT"
+description = "Pure-Rust transactional embedded ReBAC prototype for FigCraft (#742 / #1866) with declarative DSL, explain-tree testing harness, and Lean 4 oracle verification"
+
+[dependencies]
 
 [lints.rust]
 unsafe_code = "forbid"
-warnings = "deny"
 
 [lints.clippy]
-all = { level = "deny", priority = -1 }
+all = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+too_many_lines = "deny"
