@@ -1,4 +1,5 @@
 import FigCraftFormal.Cost
 import FigCraftFormal.DeltaCodec
 import FigCraftFormal.FormatCodec
+import FigCraftFormal.LazyImages
 import FigCraftFormal.StructuralSharing
