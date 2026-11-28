@@ -1,3 +1,4 @@
 lean/.lake/
 quint/*.itf.json
+rust/**/target/
 .DS_Store
