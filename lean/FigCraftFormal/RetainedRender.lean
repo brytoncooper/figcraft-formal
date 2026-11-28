@@ -172,4 +172,95 @@ theorem cached_sensitive_sound_across_zoom (docId pageId : Nat) (pageLayers : Li
     getOrComputeSensitive cached docId pageId pageLayers = computeSensitive pageLayers := by
   simp [getOrComputeSensitive]
 
+/-! ### Exact Box-Blur Reciprocal Multiply-Shift (`fx.rs::ByWidth`) -/
+
+/-- Reciprocal multiplier `m = ceil(2^(8 + 2*log) / d)`. -/
+def byWidthMultiplier (d log : Nat) : Nat :=
+  (2 ^ (8 + 2 * log) + d - 1) / d
+
+/-- Theorem 5 (Exact Reciprocal Division for Box Blur):
+    For any box width `d ≥ 1` with `d ≤ 2^log`, `shift = 8 + 2*log`, and any
+    channel sum `sum ≤ 255 * d`, replacing integer division `sum / d` with
+    `(sum * ceil(2^shift / d)) >> shift` is bit-for-bit exact. -/
+theorem byWidth_exact (d log sum : Nat)
+    (hdPos : 1 ≤ d)
+    (hdBound : d ≤ 2 ^ log)
+    (hSum : sum ≤ 255 * d) :
+    (sum * byWidthMultiplier d log) / 2 ^ (8 + 2 * log) = sum / d := by
+  let S := 2 ^ (8 + 2 * log)
+  let m := byWidthMultiplier d log
+  change (sum * m) / S = sum / d
+  have hSpos : 0 < S := Nat.pow_pos (by decide : 0 < 2)
+  have hSfactor : S = 256 * 2 ^ log * 2 ^ log := by
+    have h1 : 8 + 2 * log = 8 + (log + log) := by omega
+    show 2 ^ (8 + 2 * log) = 256 * 2 ^ log * 2 ^ log
+    rw [h1, Nat.pow_add, Nat.pow_add]
+    have h256 : (2 : Nat) ^ 8 = 256 := by decide
+    rw [h256, Nat.mul_assoc]
+  -- Bounds on `m * d`: `S ≤ m * d < S + d`.
+  have hmLower : S ≤ m * d := by
+    have hMod := Nat.div_add_mod (S + d - 1) d
+    have hModLt : (S + d - 1) % d < d := Nat.mod_lt _ (by omega)
+    have hEq : d * m + (S + d - 1) % d = S + d - 1 := hMod
+    rw [Nat.mul_comm]
+    omega
+  have hmUpper : m * d < S + d := by
+    have hMod := Nat.div_add_mod (S + d - 1) d
+    have hEq : d * m + (S + d - 1) % d = S + d - 1 := hMod
+    rw [Nat.mul_comm]
+    omega
+  -- Write `sum = q * d + r` with `r < d`.
+  let q := sum / d
+  let r := sum % d
+  change (sum * m) / S = q
+  have hDiv : d * q + r = sum := Nat.div_add_mod sum d
+  have hrLt : r < d := Nat.mod_lt sum (by omega)
+  -- Show `q * S ≤ sum * m < (q + 1) * S`.
+  have hLo : q * S ≤ sum * m := by
+    have h1 : q * S ≤ q * (m * d) := Nat.mul_le_mul_left q hmLower
+    have h2 : q * (m * d) = (d * q) * m := by
+      rw [Nat.mul_comm m d, ← Nat.mul_assoc, Nat.mul_comm q d]
+    have h3 : (d * q) * m ≤ (d * q + r) * m := Nat.mul_le_mul_right m (Nat.le_add_right _ _)
+    rw [hDiv] at h3
+    omega
+  have hHi : sum * m < (q + 1) * S := by
+    have hEps : m * d - S < d := by omega
+    have hPow : 1 ≤ 2 ^ log := Nat.one_le_pow _ _ (by decide)
+    have hSumLt : sum < 256 * 2 ^ log := by
+      have h255 : 255 * d ≤ 255 * 2 ^ log := Nat.mul_le_mul_left 255 hdBound
+      omega
+    have hEpsLt : m * d - S < 2 ^ log := Nat.lt_of_lt_of_le hEps hdBound
+    have hProdLt : sum * (m * d - S) < S := by
+      have hA : 256 * 2 ^ log - 1 < 256 * 2 ^ log := by omega
+      have hB : 2 ^ log - 1 < 2 ^ log := by omega
+      have hCalc : sum * (m * d - S) < (256 * 2 ^ log) * (2 ^ log) := by
+        calc sum * (m * d - S)
+            ≤ sum * (2 ^ log - 1) := Nat.mul_le_mul_left sum (by omega)
+          _ ≤ (256 * 2 ^ log - 1) * (2 ^ log - 1) := Nat.mul_le_mul_right _ (by omega)
+          _ ≤ (256 * 2 ^ log - 1) * (2 ^ log) := Nat.mul_le_mul_left _ (Nat.le_of_lt hB)
+          _ < (256 * 2 ^ log) * (2 ^ log) := Nat.mul_lt_mul_of_pos_right hA (by omega)
+      omega
+    have hDrGe : 1 ≤ d - r := by omega
+    have hDrS : S ≤ (d - r) * S := by
+      simpa using Nat.mul_le_mul_right S hDrGe
+    have hKey : sum * (m * d) < ((q + 1) * d) * S := by
+      have hExpand1 : sum * (m * d) = sum * S + sum * (m * d - S) := by
+        rw [← Nat.mul_add, Nat.add_sub_of_le hmLower]
+      have hExpand2 : ((q + 1) * d) * S = (d * q + r) * S + (d - r) * S := by
+        rw [← Nat.add_mul]
+        congr 1
+        rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm q d]
+        omega
+      rw [hDiv] at hExpand2
+      omega
+    have hCancel : (sum * m) * d < ((q + 1) * S) * d := by
+      have hL : (sum * m) * d = sum * (m * d) := Nat.mul_assoc sum m d
+      have hR : ((q + 1) * S) * d = ((q + 1) * d) * S := by
+        rw [Nat.mul_assoc, Nat.mul_comm S d, ← Nat.mul_assoc]
+      omega
+    exact Nat.lt_of_mul_lt_mul_right hCancel
+  have hGe : q ≤ (sum * m) / S := (Nat.le_div_iff_mul_le hSpos).mpr hLo
+  have hLt : (sum * m) / S < q + 1 := (Nat.div_lt_iff_lt_mul hSpos).mpr hHi
+  omega
+
 end FigCraftFormal.RetainedRender
